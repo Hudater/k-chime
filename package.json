@@ -1,0 +1,47 @@
+{
+  "name": "kiro-approval-chime",
+  "publisher": "localtools",
+  "version": "1.1.1",
+  "displayName": "Kiro Approval Chime",
+  "description": "Plays a custom sound for Kiro tool approval requests on macOS.",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "chime.choose",
+        "title": "Approval Chime: Choose Sound"
+      },
+      {
+        "command": "chime.preview",
+        "title": "Approval Chime: Preview Sound"
+      },
+      {
+        "command": "chime.reset",
+        "title": "Approval Chime: Restore Default Sound"
+      },
+      {
+        "command": "chime.disable",
+        "title": "Approval Chime: Disable for Workspace"
+      },
+      {
+        "command": "chime.status",
+        "title": "Approval Chime: Status"
+      },
+      {
+        "command": "chime.enable",
+        "title": "Approval Chime: Enable for Workspace"
+      }
+    ]
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ]
+}
