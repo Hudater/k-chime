@@ -4,11 +4,14 @@
 
 ## Features
 
-- **IDE Provider Interface (`providers/`)** — Works across **Kiro**, **Antigravity**, **VS Code** (Copilot / Claude Code), and **any other IDE** (Cursor, Windsurf, custom agents) via a pluggable provider contract:
+- **IDE Provider Interface (`providers/`)** — Works across **Kiro**, **Antigravity**, **VS Code** (Copilot / Claude Code), **OpenAI Codex** (CLI & Desktop App), **ChatGPT Desktop App** (macOS), and **any other IDE** (Cursor, Windsurf, custom agents) via a pluggable provider contract:
   - **Kiro**: Automatically tails the current window's `Kiro Logs.log` for `acp.tool_approval.request`.
   - **Antigravity**: Listens for `PreToolUse` lifecycle hook events via `~/.gemini/config/hooks.json` (one-click install via **Approval Chime: Setup IDE Hook / Integration**).
+  - **Codex (CLI / Desktop)**: Listens for `PermissionRequest` lifecycle hook events via `~/.codex/hooks.json` (one-click install + `[features] hooks = true` in `~/.codex/config.toml`) and macOS `com.openai.codex` notifications.
+  - **ChatGPT Desktop (macOS)**: Watches macOS notification / `com.openai.chat` unified log stream alongside your active IDE provider.
   - **VS Code / Cursor / Claude Code**: Listens for hook events via the bundled `trigger.js` bridge (`~/.approval-chime/events.log`) with workspace-scoped cross-window deduplication.
   - **Custom / Any IDE**: Configure arbitrary log file paths and regex patterns in the Settings UI or `approvalChime.customLogPath` / `approvalChime.customPattern`.
+- **Unfocused-Only Notifications** — Enable **Only notify when window is not in focus** (`approvalChime.notifyOnlyWhenUnfocused` or Settings UI) to suppress chimes while the active IDE window (or ChatGPT / Codex desktop app on macOS) is currently in focus.
 - **Time-of-Day Audio Schedules** — Assign different audio clips to different hours of the day using the **Approval Chime: Configure Sounds & Schedule** UI (`chime.configure`):
   - Native time pickers (`Start Time` / `End Time`), including overnight ranges (e.g. `22:00` to `06:00`).
   - Live 24-hour timeline bar and active rule indicator.

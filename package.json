@@ -58,10 +58,17 @@
             "auto",
             "kiro",
             "antigravity",
+            "codex",
+            "chatgpt",
             "vscode",
             "custom"
           ],
           "description": "IDE provider used to listen for tool approval requests."
+        },
+        "approvalChime.notifyOnlyWhenUnfocused": {
+          "type": "boolean",
+          "default": false,
+          "description": "Only play chimes when the active IDE window or source desktop app (ChatGPT / Codex) is not in focus."
         },
         "approvalChime.customLogPath": {
           "type": "string",

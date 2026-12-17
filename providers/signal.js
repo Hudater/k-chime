@@ -13,6 +13,7 @@ function isPathInsideOrEqual(target, parent) {
 }
 
 function matchesWorkspace(event, workspacePaths) {
+  if (event?.global === true || event?.source === 'chatgpt') return true
   if (!Array.isArray(workspacePaths) || workspacePaths.length === 0) return true
   const candidates = []
   if (event.cwd) candidates.push(event.cwd)

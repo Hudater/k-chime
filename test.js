@@ -1,14 +1,32 @@
 const assert = require('node:assert/strict')
+const { EventEmitter } = require('node:events')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { PassThrough } = require('node:stream')
 
 const monitor = require('./monitor')
 const scheduler = require('./scheduler')
 const providers = require('./providers')
+const codexProvider = require('./providers/codex')
+const chatgptProvider = require('./providers/chatgpt')
+const { createMacLogStreamListener } = require('./providers/stream')
 const { matchesWorkspace, claimEventLock } = require('./providers/signal')
-const { emitEvent } = require('./trigger')
-const { installAntigravityHook, getWebviewHtml } = require('./webview')
+const { parseArgs, emitEvent } = require('./trigger')
+const {
+  installAntigravityHook,
+  installCodexHook,
+  ensureTomlFeaturesHooks,
+  getWebviewHtml
+} = require('./webview')
+const {
+  parseLsappinfoOutput,
+  isAppMatch,
+  writeWindowFocusState,
+  removeWindowFocusState,
+  isAnyMatchingWindowFocused,
+  shouldNotify
+} = require('./focus')
 
 async function testMonitorLegacyAndCustom() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chime-mon-'))
@@ -90,6 +108,9 @@ async function testSchedulerAndMigration() {
 
     const saved = await scheduler.saveConfig(dataDir, {
       provider: 'antigravity',
+      notifyOnlyWhenUnfocused: true,
+      watchCodexDesktop: true,
+      watchChatGptDesktop: true,
       defaultSound: storage.defaultSound,
       schedules: [
         { id: 'm', label: 'Morning', startTime: '08:00', endTime: '12:00', soundPath: morningClip, enabled: true },
@@ -101,6 +122,9 @@ async function testSchedulerAndMigration() {
 
     const reloaded = await scheduler.loadConfig(dataDir)
     assert.equal(reloaded.provider, 'antigravity')
+    assert.equal(reloaded.notifyOnlyWhenUnfocused, true)
+    assert.equal(reloaded.watchCodexDesktop, true)
+    assert.equal(reloaded.watchChatGptDesktop, true)
     assert.equal(reloaded.schedules.length, 4)
 
     const at0930 = new Date(2026, 0, 1, 9, 30)
@@ -228,13 +252,223 @@ async function testWebviewAndHookInstall() {
     const parsed = JSON.parse(fs.readFileSync(hooksPath, 'utf8'))
     assert.ok(parsed['existing-hook'])
     assert.ok(parsed['approval-chime']?.PreToolUse?.[0]?.hooks?.[0]?.command.includes('/ext/trigger.js'))
+
+    // Codex hook installation + TOML merging
+    const codexDir = path.join(fakeHome, '.codex')
+    fs.mkdirSync(codexDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(codexDir, 'hooks.json'),
+      JSON.stringify({
+        hooks: {
+          Stop: [{ matcher: '.*', hooks: [{ type: 'command', command: 'echo stop' }] }],
+          PermissionRequest: [{ matcher: '.*', hooks: [{ type: 'command', command: 'echo user-hook' }] }]
+        }
+      })
+    )
+    fs.writeFileSync(path.join(codexDir, 'config.toml'), 'model = "gpt-5"\n\n[features]\nshell_snapshot = true\n')
+
+    const codexRes = await installCodexHook(fakeHome, '/ext/trigger.js')
+    await installCodexHook(fakeHome, '/ext/trigger.js') // idempotent re-install
+    const codexHooks = JSON.parse(fs.readFileSync(codexRes.hooksPath, 'utf8'))
+    assert.equal(codexHooks.hooks.Stop.length, 1)
+    assert.equal(codexHooks.hooks.PermissionRequest.length, 2)
+    assert.ok(codexHooks.hooks.PermissionRequest[1].hooks[0].command.includes('--source codex --global'))
+
+    const codexToml = fs.readFileSync(codexRes.configPath, 'utf8')
+    assert.ok(codexToml.includes('[features]\nhooks = true\nshell_snapshot = true'))
   } finally {
     fs.rmSync(fakeHome, { recursive: true, force: true })
   }
 
+  assert.equal(ensureTomlFeaturesHooks(''), '[features]\nhooks = true\n')
+  assert.equal(
+    ensureTomlFeaturesHooks('[features]\nhooks = false\n[other]\nhooks = false\n'),
+    '[features]\nhooks = true\n[other]\nhooks = false\n'
+  )
+
   const html = getWebviewHtml('test-nonce')
   assert.ok(html.includes('script-src \'nonce-test-nonce\''))
   assert.ok(html.includes('type = \'time\''))
+  assert.ok(html.includes('notifyUnfocusedCheck'))
+  assert.ok(html.includes('watchCodexDesktopCheck'))
+  assert.ok(html.includes('watchChatGptDesktopCheck'))
+}
+
+async function testFocusAndWindowTracking() {
+  const parsed = parseLsappinfoOutput(
+    '"ChatGPT" ASN:0x0-0x123:\n    bundleID="com.openai.chat"\n    pid = 999 !cgsConnection\n'
+  )
+  assert.deepEqual(parsed, { name: 'ChatGPT', bundleId: 'com.openai.chat', pid: 999 })
+  assert.equal(isAppMatch(parsed, 'chatgpt'), true)
+  assert.equal(isAppMatch(parsed, 'codex'), false)
+
+  const codexApp = { name: 'Codex', bundleId: 'com.openai.codex', pid: 1001 }
+  assert.equal(isAppMatch(codexApp, 'codex'), true)
+  const agyApp = { name: 'Antigravity', bundleId: 'com.google.antigravity', pid: 1002 }
+
+  // Disabled focus filter always notifies
+  assert.equal(
+    (await shouldNotify({ notifyOnlyWhenUnfocused: false, source: 'antigravity', isIdeFocused: true })).notify,
+    true
+  )
+
+  // IDE events respect isIdeFocused
+  assert.equal(
+    (await shouldNotify({ notifyOnlyWhenUnfocused: true, source: 'antigravity', isIdeFocused: true })).notify,
+    false
+  )
+  assert.equal(
+    (await shouldNotify({ notifyOnlyWhenUnfocused: true, source: 'antigravity', isIdeFocused: false })).notify,
+    true
+  )
+
+  // ChatGPT notifies even while IDE is focused, but suppresses when ChatGPT Desktop is frontmost
+  assert.equal(
+    (await shouldNotify({
+      notifyOnlyWhenUnfocused: true,
+      source: 'chatgpt',
+      isIdeFocused: true,
+      frontmostApp: agyApp
+    })).notify,
+    true
+  )
+  assert.equal(
+    (await shouldNotify({
+      notifyOnlyWhenUnfocused: true,
+      source: 'chatgpt',
+      isIdeFocused: false,
+      frontmostApp: parsed
+    })).notify,
+    false
+  )
+
+  // Codex suppresses when Codex Desktop is frontmost OR when running inside focused workspace IDE
+  assert.equal(
+    (await shouldNotify({
+      notifyOnlyWhenUnfocused: true,
+      source: 'codex',
+      event: { cwd: '/other/repo' },
+      workspacePaths: ['/my/repo'],
+      isIdeFocused: true,
+      frontmostApp: agyApp
+    })).notify,
+    true
+  )
+  assert.equal(
+    (await shouldNotify({
+      notifyOnlyWhenUnfocused: true,
+      source: 'codex',
+      event: { cwd: '/other/repo' },
+      workspacePaths: ['/my/repo'],
+      isIdeFocused: false,
+      frontmostApp: codexApp
+    })).notify,
+    false
+  )
+  assert.equal(
+    (await shouldNotify({
+      notifyOnlyWhenUnfocused: true,
+      source: 'codex',
+      event: { cwd: '/my/repo/sub' },
+      workspacePaths: ['/my/repo'],
+      isIdeFocused: true,
+      frontmostApp: agyApp
+    })).notify,
+    false
+  )
+
+  // Multi-window focus state file tracking
+  const winDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chime-win-'))
+  try {
+    await writeWindowFocusState(winDir, {
+      pid: process.pid,
+      focused: true,
+      workspacePaths: ['/ws/alpha']
+    })
+    assert.equal(await isAnyMatchingWindowFocused(winDir, { cwd: '/ws/alpha/sub' }, process.pid + 1), true)
+    assert.equal(await isAnyMatchingWindowFocused(winDir, { cwd: '/ws/beta' }, process.pid + 1), false)
+    await removeWindowFocusState(winDir, process.pid)
+    assert.equal(await isAnyMatchingWindowFocused(winDir, { cwd: '/ws/alpha' }, process.pid + 1), false)
+  } finally {
+    fs.rmSync(winDir, { recursive: true, force: true })
+  }
+}
+
+async function testCodexAndChatGptProviders() {
+  const reg = providers.createRegistry()
+  assert.equal((await reg.resolveProvider({ appName: 'Codex', settings: { provider: 'auto' } })).id, 'codex')
+  assert.equal((await reg.resolveProvider({ appName: 'ChatGPT', settings: { provider: 'auto' } })).id, 'chatgpt')
+
+  const recipeIds = reg.getAllHookRecipes({ homeDir: '/tmp/home', triggerScript: '/tmp/trigger.js' }).map(r => r.id)
+  assert.ok(recipeIds.includes('codex-hooks'))
+  assert.ok(recipeIds.includes('codex-config-toml'))
+  assert.ok(recipeIds.includes('chatgpt-desktop'))
+
+  assert.equal(matchesWorkspace({ source: 'codex', global: true, cwd: '/anywhere' }, ['/repo']), true)
+  assert.equal(matchesWorkspace({ source: 'chatgpt', cwd: '/anywhere' }, ['/repo']), true)
+
+  // Stream matcher checks
+  assert.equal(codexProvider.matchCodexStreamLine('Filtering the log data using predicate'), false)
+  assert.equal(
+    codexProvider.matchCodexStreamLine('2026-12-17 16:00:00 usernoted Presenting <NotificationRecord app="com.openai.codex">').source,
+    'codex'
+  )
+  assert.equal(
+    chatgptProvider.matchChatGptStreamLine('2026-12-17 16:00:00 com.openai.chat [desktop-notifications] show turn-complete').source,
+    'chatgpt'
+  )
+  assert.equal(chatgptProvider.matchChatGptStreamLine('unrelated heartbeat line'), false)
+
+  // Mocked macOS log stream listener with cooldown
+  let kills = 0
+  const fakeChild = new EventEmitter()
+  fakeChild.stdout = new PassThrough()
+  fakeChild.stderr = new PassThrough()
+  fakeChild.killed = false
+  fakeChild.kill = () => {
+    fakeChild.killed = true
+    kills++
+  }
+
+  const hits = []
+  const streamListener = createMacLogStreamListener(
+    {
+      predicate: 'subsystem == "com.openai.chat"',
+      matchLine: chatgptProvider.matchChatGptStreamLine,
+      label: 'ChatGPT Test',
+      cooldownMs: 5000,
+      platform: 'darwin',
+      spawnFn: () => fakeChild
+    },
+    evt => hits.push(evt)
+  )
+
+  await streamListener.ready
+  fakeChild.stdout.write(
+    '2026-12-17 16:00:00 usernoted Presenting <NotificationRecord app="com.openai.chat">\n' +
+    '2026-12-17 16:00:00 com.openai.chat [desktop-notifications] show turn-complete\n'
+  )
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(hits.length, 1)
+  streamListener.dispose()
+  assert.equal(kills, 1)
+
+  // trigger.js arg parsing for --global and Codex legacy notify JSON
+  const parsedArgs = parseArgs([
+    '--source', 'codex', '--global',
+    '{"type":"agent-turn-complete","cwd":"/tmp/codex-proj"}'
+  ])
+  assert.equal(parsedArgs.source, 'codex')
+  assert.equal(parsedArgs.global, true)
+  assert.equal(parsedArgs.positionalJson?.cwd, '/tmp/codex-proj')
+
+  const sigRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'chime-global-'))
+  try {
+    const emitted = await emitEvent({ dataDir: sigRoot, source: 'codex', global: true, cwd: '/other' })
+    assert.equal(emitted.payload.global, true)
+  } finally {
+    fs.rmSync(sigRoot, { recursive: true, force: true })
+  }
 }
 
 function testPackageJson() {
@@ -255,6 +489,9 @@ function testPackageJson() {
     assert.equal(palette.find(c => c.command === 'chime.' + id)?.title, 'Approval Chime: ' + label)
   }
   assert.ok(pkg.contributes.configuration.properties['approvalChime.provider'])
+  assert.ok(pkg.contributes.configuration.properties['approvalChime.notifyOnlyWhenUnfocused'])
+  assert.ok(pkg.contributes.configuration.properties['approvalChime.provider'].enum.includes('codex'))
+  assert.ok(pkg.contributes.configuration.properties['approvalChime.provider'].enum.includes('chatgpt'))
 }
 
 ;(async () => {
@@ -262,6 +499,8 @@ function testPackageJson() {
   await testSchedulerAndMigration()
   await testProvidersAndSignalBridge()
   await testWebviewAndHookInstall()
+  await testFocusAndWindowTracking()
+  await testCodexAndChatGptProviders()
   testPackageJson()
   console.log('passed')
 })().catch(err => {

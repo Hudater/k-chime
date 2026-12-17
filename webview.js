@@ -50,6 +50,99 @@ async function installAntigravityHook(homeDir, triggerScript) {
   return hooksPath
 }
 
+function ensureTomlFeaturesHooks(rawToml) {
+  const text = typeof rawToml === 'string' ? rawToml : ''
+  const lines = text ? text.split(/\r?\n/) : []
+  const headerIdx = lines.findIndex(line => /^\s*\[features\]\s*(?:#.*)?$/.test(line))
+
+  if (headerIdx === -1) {
+    const trimmed = text.replace(/\s+$/, '')
+    return trimmed ? `${trimmed}\n\n[features]\nhooks = true\n` : '[features]\nhooks = true\n'
+  }
+
+  let sectionEnd = lines.length
+  for (let i = headerIdx + 1; i < lines.length; i++) {
+    if (/^\s*\[/.test(lines[i])) {
+      sectionEnd = i
+      break
+    }
+  }
+
+  let hooksLineIdx = -1
+  for (let i = headerIdx + 1; i < sectionEnd; i++) {
+    if (/^\s*hooks\s*=/.test(lines[i])) {
+      hooksLineIdx = i
+      break
+    }
+  }
+
+  if (hooksLineIdx !== -1) {
+    lines[hooksLineIdx] = 'hooks = true'
+  } else {
+    lines.splice(headerIdx + 1, 0, 'hooks = true')
+  }
+
+  const joined = lines.join('\n')
+  return joined.endsWith('\n') ? joined : `${joined}\n`
+}
+
+async function installCodexHook(homeDir, triggerScript) {
+  const codexDir = path.join(homeDir, '.codex')
+  const hooksPath = path.join(codexDir, 'hooks.json')
+  const configPath = path.join(codexDir, 'config.toml')
+  await fs.mkdir(codexDir, { recursive: true })
+
+  let existing = {}
+  if (fsSync.existsSync(hooksPath)) {
+    const raw = await fs.readFile(hooksPath, 'utf8')
+    try {
+      existing = JSON.parse(raw)
+      if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+        throw new Error('Existing hooks.json must be a JSON object.')
+      }
+    } catch (err) {
+      throw new Error(`Could not parse ${hooksPath}: ${err.message}`)
+    }
+  }
+
+  if (!existing.hooks || typeof existing.hooks !== 'object' || Array.isArray(existing.hooks)) {
+    existing.hooks = {}
+  }
+
+  const currentRules = Array.isArray(existing.hooks.PermissionRequest)
+    ? existing.hooks.PermissionRequest.filter(rule => {
+        const cmds = Array.isArray(rule?.hooks) ? rule.hooks.map(h => String(h?.command || '')) : []
+        return !cmds.some(c => c.includes('trigger.js'))
+      })
+    : []
+
+  currentRules.push({
+    matcher: '.*',
+    hooks: [
+      {
+        type: 'command',
+        command: `node "${triggerScript}" --source codex --global`,
+        timeout: 5
+      }
+    ]
+  })
+  existing.hooks.PermissionRequest = currentRules
+
+  const hooksTmp = path.join(codexDir, `hooks.${process.pid}.${Date.now()}.tmp`)
+  await fs.writeFile(hooksTmp, JSON.stringify(existing, null, 2) + '\n', 'utf8')
+  await fs.rename(hooksTmp, hooksPath)
+
+  const rawToml = fsSync.existsSync(configPath) ? await fs.readFile(configPath, 'utf8') : ''
+  const nextToml = ensureTomlFeaturesHooks(rawToml)
+  if (nextToml !== rawToml) {
+    const cfgTmp = path.join(codexDir, `config.${process.pid}.${Date.now()}.tmp`)
+    await fs.writeFile(cfgTmp, nextToml, 'utf8')
+    await fs.rename(cfgTmp, configPath)
+  }
+
+  return { hooksPath, configPath }
+}
+
 function getWebviewHtml(nonce) {
   return `<!DOCTYPE html>
 <html lang="en">
@@ -212,6 +305,14 @@ function getWebviewHtml(nonce) {
       color: var(--muted);
       word-break: break-word;
     }
+    .toggle-list { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+    .toggle-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      cursor: pointer;
+    }
+    .toggle-row input[type="checkbox"] { margin-top: 3px; }
   </style>
 </head>
 <body>
@@ -234,6 +335,33 @@ function getWebviewHtml(nonce) {
           <div id="statusText" class="status-line">Loading...</div>
         </div>
         <span id="activeNowBadge" class="badge active">Active: Default</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Focus &amp; Desktop Apps</h2>
+      <div class="toggle-list">
+        <label class="toggle-row">
+          <input type="checkbox" id="notifyUnfocusedCheck" />
+          <div>
+            <div><strong>Only notify when window is not in focus</strong></div>
+            <div class="subtitle">Suppresses chimes while this IDE window or the ChatGPT / Codex desktop app is focused.</div>
+          </div>
+        </label>
+        <label class="toggle-row">
+          <input type="checkbox" id="watchCodexDesktopCheck" />
+          <div>
+            <div><strong>Monitor Codex Desktop App notifications (macOS)</strong></div>
+            <div class="subtitle">Watches macOS notification stream for Codex Desktop alongside your active IDE provider.</div>
+          </div>
+        </label>
+        <label class="toggle-row">
+          <input type="checkbox" id="watchChatGptDesktopCheck" />
+          <div>
+            <div><strong>Monitor ChatGPT Desktop App notifications (macOS)</strong></div>
+            <div class="subtitle">Watches macOS notification stream for ChatGPT Desktop alongside your active IDE provider.</div>
+          </div>
+        </label>
       </div>
     </div>
 
@@ -592,6 +720,13 @@ function getWebviewHtml(nonce) {
             vscode.postMessage({ type: 'installAntigravityHook' });
           });
           actions.appendChild(installBtn);
+        } else if (r.id === 'codex-hooks') {
+          const installBtn = document.createElement('button');
+          installBtn.textContent = 'Install Codex Global Hook';
+          installBtn.addEventListener('click', () => {
+            vscode.postMessage({ type: 'installCodexHook' });
+          });
+          actions.appendChild(installBtn);
         }
         const copyBtn = document.createElement('button');
         copyBtn.className = 'secondary';
@@ -715,6 +850,9 @@ function getWebviewHtml(nonce) {
       if (!state) return;
       document.getElementById('statusText').textContent = state.statusText || 'Disabled';
       document.getElementById('defaultSoundLabel').textContent = state.config.defaultOriginalName || 'chime.wav';
+      document.getElementById('notifyUnfocusedCheck').checked = Boolean(state.config.notifyOnlyWhenUnfocused);
+      document.getElementById('watchCodexDesktopCheck').checked = Boolean(state.config.watchCodexDesktop);
+      document.getElementById('watchChatGptDesktopCheck').checked = Boolean(state.config.watchChatGptDesktop);
       renderSchedules();
       renderProviders();
       renderWatchers();
@@ -737,6 +875,18 @@ function getWebviewHtml(nonce) {
     });
     document.getElementById('resetDefaultBtn').addEventListener('click', () => {
       vscode.postMessage({ type: 'resetDefaultAudio' });
+    });
+    document.getElementById('notifyUnfocusedCheck').addEventListener('change', ev => {
+      state.config.notifyOnlyWhenUnfocused = ev.target.checked;
+      vscode.postMessage({ type: 'saveConfig', config: state.config });
+    });
+    document.getElementById('watchCodexDesktopCheck').addEventListener('change', ev => {
+      state.config.watchCodexDesktop = ev.target.checked;
+      vscode.postMessage({ type: 'saveConfig', config: state.config, restartListener: true });
+    });
+    document.getElementById('watchChatGptDesktopCheck').addEventListener('change', ev => {
+      state.config.watchChatGptDesktop = ev.target.checked;
+      vscode.postMessage({ type: 'saveConfig', config: state.config, restartListener: true });
     });
     document.getElementById('providerSelect').addEventListener('change', ev => {
       state.config.provider = ev.target.value;
@@ -823,6 +973,7 @@ function createWebviewManager(deps) {
           await pushState()
         } else if (msg.type === 'saveConfig') {
           await saveConfig(dataDir, msg.config)
+          deps.onConfigSaved?.()
           if (msg.restartListener) {
             await restartListener()
             await pushState()
@@ -904,6 +1055,9 @@ function createWebviewManager(deps) {
         } else if (msg.type === 'installAntigravityHook') {
           const hooksPath = await installAntigravityHook(homeDir, triggerScript)
           vscode.window.showInformationMessage(`Approval Chime hook installed in ${hooksPath}`)
+        } else if (msg.type === 'installCodexHook') {
+          const { hooksPath } = await installCodexHook(homeDir, triggerScript)
+          vscode.window.showInformationMessage(`Codex hook installed in ${hooksPath}. Run /hooks in Codex to trust it.`)
         }
       } catch (err) {
         vscode.window.showErrorMessage(`Approval Chime — ${err.message}`)
@@ -911,11 +1065,13 @@ function createWebviewManager(deps) {
     })
   }
 
-  return { open, pushState, installAntigravityHook }
+  return { open, pushState, installAntigravityHook, installCodexHook }
 }
 
 module.exports = {
   createWebviewManager,
   installAntigravityHook,
+  installCodexHook,
+  ensureTomlFeaturesHooks,
   getWebviewHtml
 }

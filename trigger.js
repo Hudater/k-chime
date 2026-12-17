@@ -5,6 +5,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { getDefaultDataDir, loadConfig, resolveSoundForTime } = require('./scheduler')
 const { playSound } = require('./audio')
+const { shouldNotify } = require('./focus')
 
 function parseArgs(argv) {
   const args = {
@@ -14,7 +15,9 @@ function parseArgs(argv) {
     dataDir: '',
     stdoutJson: '',
     decision: '',
-    playDirect: false
+    playDirect: false,
+    global: false,
+    positionalJson: null
   }
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]
@@ -26,6 +29,13 @@ function parseArgs(argv) {
     else if (token === '--stdout' && next) { args.stdoutJson = next; i++ }
     else if (token === '--decision' && next) { args.decision = next; i++ }
     else if (token === '--play') { args.playDirect = true }
+    else if (token === '--global') { args.global = true }
+    else if (token.startsWith('{') && !args.positionalJson) {
+      try {
+        const parsed = JSON.parse(token)
+        if (parsed && typeof parsed === 'object') args.positionalJson = parsed
+      } catch {}
+    }
   }
   return args
 }
@@ -75,6 +85,7 @@ async function emitEvent(options = {}) {
     ts: Date.now(),
     source: options.source || 'hook',
     event: options.event || 'approval_request',
+    global: options.global ? true : undefined,
     cwd: options.cwd || undefined,
     workspacePaths: Array.isArray(options.workspacePaths) && options.workspacePaths.length
       ? options.workspacePaths
@@ -92,20 +103,30 @@ async function main() {
     try { stdinJson = JSON.parse(rawStdin) } catch {}
   }
 
-  const cwd = args.cwd || stdinJson?.cwd || ''
-  const workspacePaths = Array.isArray(stdinJson?.workspacePaths) ? stdinJson.workspacePaths : []
-  const eventName = stdinJson?.hookEventName || stdinJson?.hook_event_name || args.event
+  const hookInput = stdinJson || args.positionalJson
+  const cwd = args.cwd || hookInput?.cwd || ''
+  const workspacePaths = Array.isArray(hookInput?.workspacePaths) ? hookInput.workspacePaths : []
+  const eventName = hookInput?.hookEventName || hookInput?.hook_event_name || hookInput?.type || args.event
   const dataDir = args.dataDir || getDefaultDataDir()
 
   if (args.playDirect) {
     const config = await loadConfig(dataDir)
-    const { soundPath } = resolveSoundForTime(config)
-    if (soundPath) await playSound(soundPath)
+    const focusDecision = await shouldNotify({
+      notifyOnlyWhenUnfocused: config.notifyOnlyWhenUnfocused,
+      source: args.source,
+      event: { source: args.source, cwd, workspacePaths },
+      windowsDir: path.join(dataDir, 'windows')
+    })
+    if (focusDecision.notify) {
+      const { soundPath } = resolveSoundForTime(config)
+      if (soundPath) await playSound(soundPath)
+    }
   } else {
     await emitEvent({
       dataDir,
       source: args.source,
       event: eventName,
+      global: args.global,
       cwd,
       workspacePaths
     })
@@ -115,9 +136,9 @@ async function main() {
     process.stdout.write(args.stdoutJson + '\n')
   } else if (args.decision) {
     process.stdout.write(JSON.stringify({ decision: args.decision }) + '\n')
-  } else if (stdinJson?.hookEventName === 'PreToolUse') {
+  } else if (hookInput?.hookEventName === 'PreToolUse' && args.source !== 'codex') {
     process.stdout.write(JSON.stringify({ decision: 'ask' }) + '\n')
-  } else if (stdinJson && typeof stdinJson === 'object') {
+  } else if (hookInput && typeof hookInput === 'object') {
     process.stdout.write('{}\n')
   }
 }

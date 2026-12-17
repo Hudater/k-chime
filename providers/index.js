@@ -2,6 +2,8 @@ const monitor = require('../monitor')
 const kiroProvider = require('./kiro')
 const antigravityProvider = require('./antigravity')
 const vscodeProvider = require('./vscode')
+const codexProvider = require('./codex')
+const chatgptProvider = require('./chatgpt')
 const customProvider = require('./custom')
 const { createSignalListener } = require('./signal')
 
@@ -27,7 +29,9 @@ function validateProvider(provider) {
   return provider
 }
 
-function createRegistry(initialProviders = [kiroProvider, antigravityProvider, vscodeProvider, customProvider]) {
+function createRegistry(
+  initialProviders = [kiroProvider, antigravityProvider, codexProvider, chatgptProvider, vscodeProvider, customProvider]
+) {
   const map = new Map()
 
   function registerProvider(provider) {
@@ -63,12 +67,14 @@ function createRegistry(initialProviders = [kiroProvider, antigravityProvider, v
   async function createListener(ctx, notify) {
     const provider = await resolveProvider(ctx)
     const cooldownMs = typeof ctx?.settings?.cooldownMs === 'number' ? ctx.settings.cooldownMs : 250
-    let lastTriggerAt = 0
+    const lastTriggerBySource = new Map()
 
     const guardedNotify = event => {
       const now = Date.now()
+      const sourceKey = event?.source || provider.id
+      const lastTriggerAt = lastTriggerBySource.get(sourceKey) || 0
       if (cooldownMs > 0 && now - lastTriggerAt < cooldownMs) return
-      lastTriggerAt = now
+      lastTriggerBySource.set(sourceKey, now)
       notify({ provider: provider.id, event })
     }
 
@@ -81,6 +87,21 @@ function createRegistry(initialProviders = [kiroProvider, antigravityProvider, v
       listeners.push({
         primary: false,
         listener: createSignalListener(ctx, guardedNotify, { label: 'Hook Signal' })
+      })
+    }
+
+    // Attach optional macOS desktop watchers for Codex & ChatGPT alongside the primary IDE provider
+    if (provider.id !== 'codex' && ctx?.config?.watchCodexDesktop && process.platform === 'darwin') {
+      listeners.push({
+        primary: false,
+        listener: codexProvider.createDesktopWatcher(ctx, guardedNotify)
+      })
+    }
+
+    if (provider.id !== 'chatgpt' && ctx?.config?.watchChatGptDesktop && process.platform === 'darwin') {
+      listeners.push({
+        primary: false,
+        listener: chatgptProvider.createDesktopWatcher(ctx, guardedNotify)
       })
     }
 

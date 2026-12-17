@@ -10,27 +10,57 @@ const {
   resolveSoundForTime
 } = require('./scheduler')
 const providers = require('./providers')
-const { createWebviewManager, installAntigravityHook } = require('./webview')
+const { createWebviewManager, installAntigravityHook, installCodexHook } = require('./webview')
+const { writeWindowFocusState, removeWindowFocusState, shouldNotify } = require('./focus')
 
 exports.activate = context => {
   const { commands, window, workspace, env, extensions, StatusBarAlignment } = require('vscode')
   const homeDir = os.homedir()
   const dataDir = getDefaultDataDir(homeDir)
   const clipsDir = path.join(dataDir, 'clips')
+  const windowsDir = path.join(dataDir, 'windows')
   const bundled = path.join(__dirname, 'chime.wav')
   const triggerScript = path.join(__dirname, 'trigger.js')
 
   let listener = null
   let starting = null
+  let ideFocused = Boolean(window.state?.focused)
+
+  function getWorkspacePaths() {
+    return (workspace.workspaceFolders || []).map(f => f.uri.fsPath)
+  }
+
+  function syncFocusState(focused = window.state?.focused) {
+    ideFocused = Boolean(focused)
+    writeWindowFocusState(windowsDir, {
+      pid: process.pid,
+      focused: ideFocused,
+      workspacePaths: getWorkspacePaths()
+    }).catch(() => {})
+  }
 
   function readSettings() {
     const cfg = workspace.getConfiguration('approvalChime')
+    const inspectedFocus = typeof cfg.inspect === 'function' ? cfg.inspect('notifyOnlyWhenUnfocused') : null
+    const hasExplicitFocusSetting =
+      inspectedFocus?.workspaceValue !== undefined ||
+      inspectedFocus?.globalValue !== undefined ||
+      inspectedFocus?.workspaceFolderValue !== undefined
     return {
       provider: cfg.get('provider', 'auto'),
       customLogPath: cfg.get('customLogPath', ''),
       customPattern: cfg.get('customPattern', ''),
-      cooldownMs: cfg.get('cooldownMs', 250)
+      cooldownMs: cfg.get('cooldownMs', 250),
+      notifyOnlyWhenUnfocused: cfg.get('notifyOnlyWhenUnfocused', false),
+      hasExplicitFocusSetting
     }
+  }
+
+  function resolveNotifyOnlyWhenUnfocused(config) {
+    const settings = readSettings()
+    return settings.hasExplicitFocusSetting
+      ? Boolean(settings.notifyOnlyWhenUnfocused)
+      : Boolean(config?.notifyOnlyWhenUnfocused)
   }
 
   function buildContext(config) {
@@ -55,8 +85,18 @@ exports.activate = context => {
     return `Default (${config.defaultOriginalName || 'chime.wav'})`
   }
 
-  function triggerChime() {
+  async function triggerChime(payload) {
     const config = loadConfigSync(dataDir)
+    const focusDecision = await shouldNotify({
+      notifyOnlyWhenUnfocused: resolveNotifyOnlyWhenUnfocused(config),
+      source: payload?.event?.source || payload?.provider || '',
+      event: payload?.event || {},
+      isIdeFocused: ideFocused,
+      workspacePaths: getWorkspacePaths(),
+      windowsDir
+    })
+    if (!focusDecision.notify) return
+
     const { soundPath } = resolveSoundForTime(config)
     if (!soundPath) return
     playSound(soundPath).catch(err => window.showErrorMessage(`Approval Chime — ${err.message}`))
@@ -70,8 +110,9 @@ exports.activate = context => {
     const config = loadConfigSync(dataDir)
     const activeSound = describeActiveSound(config)
     const providerLabel = listener?.provider?.displayName || (enabled ? 'Starting' : 'Disabled')
+    const focusLabel = resolveNotifyOnlyWhenUnfocused(config) ? 'Unfocused only' : 'Always'
     statusBar.text = enabled ? '$(bell) Chime' : '$(bell-slash) Chime'
-    statusBar.tooltip = `Approval Chime (${providerLabel})\nActive sound: ${activeSound}\nClick to configure time-of-day sounds & IDE provider`
+    statusBar.tooltip = `Approval Chime (${providerLabel})\nActive sound: ${activeSound}\nNotify: ${focusLabel}\nClick to configure time-of-day sounds & IDE provider`
     statusBar.show()
   }
 
@@ -111,6 +152,7 @@ exports.activate = context => {
     homeDir,
     triggerScript,
     restartListener,
+    onConfigSaved: () => updateStatusBar(),
     getStateSummary: async config => ({
       ctx: buildContext(config),
       statusText: listener?.status() || 'Disabled'
@@ -121,8 +163,16 @@ exports.activate = context => {
     dispose() {
       listener?.dispose()
       listener = null
+      removeWindowFocusState(windowsDir, process.pid)
     }
   })
+
+  if (typeof window.onDidChangeWindowState === 'function') {
+    context.subscriptions.push(
+      window.onDidChangeWindowState(state => syncFocusState(state?.focused))
+    )
+  }
+  syncFocusState(window.state?.focused)
 
   context.subscriptions.push(
     workspace.onDidChangeConfiguration(ev => {
@@ -149,6 +199,11 @@ exports.activate = context => {
         description: 'Recommended for Antigravity IDE / Antigravity 2.0',
         action: 'install-antigravity'
       },
+      {
+        label: '$(tools) Install Codex Global Hook (~/.codex/hooks.json)',
+        description: 'Recommended for OpenAI Codex CLI & Codex Desktop App',
+        action: 'install-codex'
+      },
       ...recipes.map(r => ({
         label: `$(clippy) Copy ${r.title}`,
         description: r.notes,
@@ -170,6 +225,9 @@ exports.activate = context => {
     if (picked.action === 'install-antigravity') {
       const hooksPath = await installAntigravityHook(homeDir, triggerScript)
       window.showInformationMessage(`Approval Chime hook installed in ${hooksPath}`)
+    } else if (picked.action === 'install-codex') {
+      const { hooksPath } = await installCodexHook(homeDir, triggerScript)
+      window.showInformationMessage(`Codex hook installed in ${hooksPath}. Run /hooks in Codex to trust it.`)
     } else if (picked.action === 'copy') {
       await env.clipboard.writeText(picked.recipe.snippet)
       window.showInformationMessage(`Copied hook snippet for ${picked.recipe.title} to clipboard.`)

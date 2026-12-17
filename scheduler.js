@@ -39,6 +39,9 @@ function createDefaultConfig(dataDir) {
   return {
     version: 2,
     provider: 'auto',
+    notifyOnlyWhenUnfocused: false,
+    watchCodexDesktop: false,
+    watchChatGptDesktop: false,
     defaultSound: path.join(dataDir, 'sound.wav'),
     defaultOriginalName: 'chime.wav',
     schedules: [],
@@ -89,6 +92,9 @@ function normalizeConfig(raw, dataDir) {
   return {
     version: 2,
     provider: typeof raw.provider === 'string' && raw.provider ? raw.provider : 'auto',
+    notifyOnlyWhenUnfocused: Boolean(raw.notifyOnlyWhenUnfocused),
+    watchCodexDesktop: Boolean(raw.watchCodexDesktop),
+    watchChatGptDesktop: Boolean(raw.watchChatGptDesktop),
     defaultSound: typeof raw.defaultSound === 'string' && raw.defaultSound ? raw.defaultSound : base.defaultSound,
     defaultOriginalName:
       typeof raw.defaultOriginalName === 'string' && raw.defaultOriginalName
